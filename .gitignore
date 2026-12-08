@@ -5,3 +5,11 @@ third_party/zygisk/
 *.so
 robx-inject
 robx-android-arm64.tar.gz
+app/src/main/assets/librobx.so
+app/src/main/assets/robx-inject
+app/src/main/assets/version.json
+roblox/
+.gradle/
+local.properties
+*.apk
+dist/

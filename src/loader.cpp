@@ -4,6 +4,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -267,5 +268,28 @@ extern "C" JNIEXPORT void robx_init() {
         }
         std::sort(scripts.begin(), scripts.end());
         for (const auto& s : scripts) runScriptFile(s);
+
+        // Queue watcher: the companion app drops .lua files here (as root);
+        // we execute them in the live VM and archive to done/.
+        const std::string queue = "/data/local/tmp/robx/queue";
+        const std::string done = "/data/local/tmp/robx/done";
+        std::filesystem::create_directories(queue, ec);
+        std::filesystem::create_directories(done, ec);
+        for (;;) {
+            std::vector<std::string> pending;
+            std::error_code e2;
+            for (auto& e : std::filesystem::directory_iterator(queue, e2)) {
+                if (e.is_regular_file() && e.path().extension() == ".lua")
+                    pending.push_back(e.path().string());
+            }
+            std::sort(pending.begin(), pending.end());
+            for (const auto& p : pending) {
+                runScriptFile(p);
+                std::error_code e3;
+                std::filesystem::rename(p, done + "/" + std::filesystem::path(p).filename().string(), e3);
+                if (e3) std::filesystem::remove(p, e3);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
     }).detach();
 }

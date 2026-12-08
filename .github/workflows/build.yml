@@ -4,74 +4,98 @@ on:
   push:
     branches: [ main ]
   workflow_dispatch:
-  release:
-    types: [ created ]
 
 jobs:
-  android:
+  roblox:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch current Roblox + manifest
+        run: |
+          chmod +x scripts/fetch_roblox.sh
+          ./scripts/fetch_roblox.sh
+      - name: Upload manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: roblox-meta
+          path: roblox/version.json
 
-      - name: Resolve NDK (preinstalled on runner)
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve NDK
         run: |
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
           if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
             ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
             NDK="$(ls -d "$ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)"
           fi
-          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
-            echo "No NDK found; installing via sdkmanager"
-            ROOT="${ANDROID_SDK_ROOT:-$HOME/android-sdk}"
-            yes | "$ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264" >/dev/null
-            NDK="$ROOT/ndk/26.3.11579264"
-          fi
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
-          echo "Using NDK: $NDK"
-          echo "cmake: $(cmake --version | head -1)"
-          echo "ninja: $(ninja --version)"
-
+          echo "NDK: $NDK"
       - name: Clone Luau
-        run: |
-          git clone --depth 1 https://github.com/luau-lang/luau.git third_party/luau
-
+        run: git clone --depth 1 https://github.com/luau-lang/luau.git third_party/luau
       - name: Configure
         run: |
           cmake -S . -B build/android-arm64 -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-24 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLUAU_DIR="$PWD/third_party/luau"
-
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release -DLUAU_DIR="$PWD/third_party/luau"
       - name: Build
         run: cmake --build build/android-arm64 -j"$(nproc)"
-
-      - name: Verify exports
+      - name: Strip + stage
         run: |
-          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
-            --dyn-syms build/android-arm64/librobx.so | grep -E 'robx_init|JNI_OnLoad'
+          mkdir -p out
+          STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          cp build/android-arm64/librobx.so out/
+          cp "$(find build/android-arm64 -name robx-inject -type f | head -1)" out/
+          [ -x "$STRIP" ] && { "$STRIP" --strip-unneeded out/librobx.so; "$STRIP" --strip-unneeded out/robx-inject; }
+          ls -l out
+      - name: Upload natives
+        uses: actions/upload-artifact@v4
+        with:
+          name: native
+          path: out/*
 
-      - name: Package
+  app:
+    needs: [roblox, native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Stage assets
+        run: |
+          mkdir -p app/src/main/assets
+          cp artifacts/native/librobx.so app/src/main/assets/
+          cp artifacts/native/robx-inject app/src/main/assets/
+          cp artifacts/roblox-meta/version.json app/src/main/assets/
+          ls -l app/src/main/assets
+      - name: Ensure SDK components
+        run: |
+          ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          SDKM="$ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+            yes | "$SDKM" "platforms;android-34" "build-tools;34.0.0" >/dev/null 2>&1 || true
+          fi
+      - name: Assemble APK
+        run: gradle :app:assembleDebug --no-daemon
+      - name: Collect
         run: |
           mkdir -p dist
-          cp build/android-arm64/librobx.so dist/
-          cp "$(find build/android-arm64 -name robx-inject -type f | head -1)" dist/
-          cp scripts/root_inject.sh dist/
-          chmod +x dist/robx-inject dist/root_inject.sh
-          STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          if [ -x "$STRIP" ]; then
-            "$STRIP" --strip-unneeded dist/librobx.so
-            "$STRIP" --strip-unneeded dist/robx-inject
-          fi
+          cp app/build/outputs/apk/debug/app-debug.apk dist/robx.apk
           ls -l dist
-          tar -czf robx-android-arm64.tar.gz -C dist .
-
       - uses: actions/upload-artifact@v4
         with:
-          name: robx-android-arm64
-          path: |
-            dist/librobx.so
-            dist/robx-inject
-            dist/root_inject.sh
-            robx-android-arm64.tar.gz
+          name: apk
+          path: dist/robx.apk
