@@ -1,0 +1,7 @@
+build/
+third_party/luau/
+third_party/zygisk/
+*.o
+*.so
+robx-inject
+robx-android-arm64.tar.gz

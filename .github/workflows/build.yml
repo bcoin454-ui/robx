@@ -1,0 +1,64 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+  release:
+    types: [ created ]
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Android SDK/NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Resolve NDK
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)"
+          fi
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK"
+
+      - name: Clone Luau
+        run: |
+          git clone --depth 1 https://github.com/luau-lang/luau.git third_party/luau
+
+      - name: Configure
+        run: |
+          cmake -S . -B build/android-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLUAU_DIR="$PWD/third_party/luau"
+
+      - name: Build
+        run: cmake --build build/android-arm64 -j"$(nproc)"
+
+      - name: Verify exports
+        run: |
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            --dyn-syms build/android-arm64/librobx.so | grep -E 'robx_init|JNI_OnLoad'
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/android-arm64/librobx.so dist/
+          cp build/android-arm64/robx-inject dist/
+          cp scripts/root_inject.sh dist/
+          tar -czf robx-android-arm64.tar.gz -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robx-android-arm64
+          path: |
+            dist/librobx.so
+            dist/robx-inject
+            dist/root_inject.sh
+            robx-android-arm64.tar.gz

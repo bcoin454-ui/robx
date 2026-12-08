@@ -1,0 +1,6 @@
+id=robx
+name=robx Executor
+version=v1.0
+versionCode=1
+author=ollie
+description=Android Luau executor for the current Roblox client. Zygisk injection, UNC environment, identifier shield.
