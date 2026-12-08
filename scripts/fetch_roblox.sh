@@ -22,9 +22,15 @@ echo "[*] extracting lib/arm64-v8a/libroblox.so"
 unzip -o -j "$APK" 'lib/arm64-v8a/libroblox.so' -d "$OUT" >/dev/null
 [ -s "$LIB" ] || { echo "[!] libroblox.so missing in APK"; exit 1; }
 
+AAPT="$(command -v aapt 2>/dev/null || true)"
+if [ -z "$AAPT" ]; then
+    ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+    AAPT="$(ls -d "$ROOT"/build-tools/*/aapt 2>/dev/null | sort -V | tail -1)"
+fi
+
 VER=""
-if command -v aapt >/dev/null 2>&1; then
-    VER="$(aapt dump badging "$APK" 2>/dev/null | sed -n "s/^package: name='com.roblox.client' versionCode='[0-9]*' versionName='\([^']*\)'.*/\1/p" | head -1)"
+if [ -n "$AAPT" ] && [ -x "$AAPT" ]; then
+    VER="$("$AAPT" dump badging "$APK" 2>/dev/null | sed -n "s/^package: name='com.roblox.client' versionCode='[0-9]*' versionName='\([^']*\)'.*/\1/p" | head -1)"
 fi
 [ -n "$VER" ] || VER="${ROBLOX_VERSION:-unknown}"
 
