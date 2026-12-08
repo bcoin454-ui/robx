@@ -5,15 +5,15 @@ set -e
 
 PKG="com.roblox.client"
 STAGE="/data/local/tmp/robx"
-HERE="$(cd "$(dirname "$0")/.." && pwd)"
+HERE="$(cd "$(dirname "$0")" && pwd)"
 
 mkdir -p "$STAGE"
 
-# Locate the freshly built library (CI artifact layout or local build).
-LIB="$HERE/build/android-arm64/librobx.so"
-[ -f "$LIB" ] || LIB="$HERE/librobx.so"
-INJ="$HERE/build/android-arm64/robx-inject"
-[ -f "$INJ" ] || INJ="$HERE/robx-inject"
+# Locate the library next to this script first, then a local build tree.
+LIB="$HERE/librobx.so"
+[ -f "$LIB" ] || LIB="$HERE/build/android-arm64/librobx.so"
+INJ="$HERE/robx-inject"
+[ -f "$INJ" ] || INJ="$(find "$HERE/build/android-arm64" -name robx-inject -type f 2>/dev/null | head -1)"
 
 [ -f "$LIB" ] || { echo "[!] librobx.so not found next to this script"; exit 1; }
 [ -f "$INJ" ] || { echo "[!] robx-inject not found next to this script"; exit 1; }
