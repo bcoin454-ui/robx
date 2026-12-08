@@ -58,6 +58,13 @@ jobs:
           cp build/android-arm64/librobx.so dist/
           cp "$(find build/android-arm64 -name robx-inject -type f | head -1)" dist/
           cp scripts/root_inject.sh dist/
+          chmod +x dist/robx-inject dist/root_inject.sh
+          STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          if [ -x "$STRIP" ]; then
+            "$STRIP" --strip-unneeded dist/librobx.so
+            "$STRIP" --strip-unneeded dist/robx-inject
+          fi
+          ls -l dist
           tar -czf robx-android-arm64.tar.gz -C dist .
 
       - uses: actions/upload-artifact@v4
