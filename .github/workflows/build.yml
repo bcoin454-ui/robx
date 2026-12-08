@@ -13,17 +13,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Android SDK/NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Resolve NDK
+      - name: Resolve NDK (preinstalled on runner)
         run: |
-          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
           if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
-            NDK="$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)"
+            ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+            NDK="$(ls -d "$ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)"
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "No NDK found; installing via sdkmanager"
+            ROOT="${ANDROID_SDK_ROOT:-$HOME/android-sdk}"
+            yes | "$ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264" >/dev/null
+            NDK="$ROOT/ndk/26.3.11579264"
           fi
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
           echo "Using NDK: $NDK"
+          echo "cmake: $(cmake --version | head -1)"
+          echo "ninja: $(ninja --version)"
 
       - name: Clone Luau
         run: |
