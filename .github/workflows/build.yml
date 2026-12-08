@@ -56,7 +56,7 @@ jobs:
         run: |
           mkdir -p dist
           cp build/android-arm64/librobx.so dist/
-          cp build/android-arm64/robx-inject dist/
+          cp "$(find build/android-arm64 -name robx-inject -type f | head -1)" dist/
           cp scripts/root_inject.sh dist/
           tar -czf robx-android-arm64.tar.gz -C dist .
 
