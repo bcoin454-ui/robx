@@ -6,6 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# BTI/PAC for every object (Luau included) so the final .so carries the BTI
+# GNU property and can be pc-called from a BTI-enabled Android process.
+add_compile_options(-mbranch-protection=standard)
+add_link_options(-Wl,-z,force-bti)
+
 # Path to a vendored Luau checkout (build Luau as a static lib first).
 #   git clone --depth 1 https://github.com/luau-lang/luau.git third_party/luau
 set(LUAU_DIR "${CMAKE_SOURCE_DIR}/third_party/luau" CACHE PATH "Luau source root")
