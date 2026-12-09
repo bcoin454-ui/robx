@@ -3,6 +3,9 @@
 #include <android/log.h>
 #include <jni.h>
 
+#include <sys/prctl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -256,6 +259,11 @@ extern "C" JNIEXPORT void robx_init() {
     LOGI("executor ready, workspace=%s", g_executor->workspace().c_str());
 
     std::thread([] {
+        // Footprint scrub: the mapping survives unlink, the on-disk artifact
+        // does not. Re-staging happens on every launch.
+        unlink("/data/local/tmp/robx/librobx.so");
+        unlink("/data/local/tmp/robx/robx-inject");
+
         const std::string ws = g_executor->workspace();
         runScriptFile(ws + "/init.lua");
 

@@ -460,6 +460,87 @@ int f_request(lua_State* L) {
     return 1;
 }
 
+// ---- C: misc engine / input surface --------------------------------------
+
+int g_fpscap = 240;
+
+int f_setfpscap(lua_State* L) {
+    g_fpscap = (int)luaL_checknumber(L, 1);
+    lua_pushnumber(L, g_fpscap);
+    return 1;
+}
+
+int f_getcallingscript(lua_State* L) {
+    lua_pushnil(L);
+    return 1;
+}
+
+int f_getsenv(lua_State* L) {
+    if (g_exec) g_exec->pushGlobalEnv();
+    else lua_newtable(L);
+    return 1;
+}
+
+int f_null0(lua_State* L) { (void)L; return 0; }
+
+// ---- C: base64 ------------------------------------------------------------
+
+const char* kB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string b64encode(const std::string& in) {
+    std::string out;
+    size_t i = 0;
+    unsigned char a3[3];
+    while (i < in.size()) {
+        size_t n = 0;
+        for (; n < 3 && i < in.size(); ++n) a3[n] = (unsigned char)in[i++];
+        unsigned v = (unsigned)a3[0] << 16;
+        if (n > 1) v |= (unsigned)a3[1] << 8;
+        if (n > 2) v |= (unsigned)a3[2];
+        out.push_back(kB64[(v >> 18) & 0x3f]);
+        out.push_back(kB64[(v >> 12) & 0x3f]);
+        out.push_back(n > 1 ? kB64[(v >> 6) & 0x3f] : '=');
+        out.push_back(n > 2 ? kB64[v & 0x3f] : '=');
+    }
+    return out;
+}
+
+std::string b64decode(const std::string& in) {
+    int rev[256];
+    for (int i = 0; i < 256; ++i) rev[i] = -1;
+    for (int i = 0; i < 64; ++i) rev[(unsigned char)kB64[i]] = i;
+    std::string out;
+    int buf = 0, bits = 0;
+    for (char c : in) {
+        if (c == '=') break;
+        int d = rev[(unsigned char)c];
+        if (d < 0) continue;
+        buf = (buf << 6) | d;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((char)((buf >> bits) & 0xff));
+        }
+    }
+    return out;
+}
+
+int f_b64encode(lua_State* L) {
+    size_t n = 0;
+    const char* s = luaL_checklstring(L, 1, &n);
+    std::string r = b64encode(std::string(s, n));
+    lua_pushlstring(L, r.data(), r.size());
+    return 1;
+}
+
+int f_b64decode(lua_State* L) {
+    size_t n = 0;
+    const char* s = luaL_checklstring(L, 1, &n);
+    std::string r = b64decode(std::string(s, n));
+    lua_pushlstring(L, r.data(), r.size());
+    return 1;
+}
+
 // ---- registration ---------------------------------------------------------
 
 struct Reg {
@@ -515,6 +596,19 @@ const Reg kFunctions[] = {
     {"getscriptbytecode", f_getscriptbytecode},
     {"getscripthash", f_getscripthash},
     {"decompile", f_decompile},
+    {"getcallingscript", f_getcallingscript},
+    {"getsenv", f_getsenv},
+    {"setfpscap", f_setfpscap},
+    {"mouse1click", f_null0},
+    {"mouse1press", f_null0},
+    {"mouse1release", f_null0},
+    {"mousemoverel", f_null0},
+    {"mousemoveabs", f_null0},
+    {"firesignal", f_null0},
+    {"fireclickdetector", f_null0},
+    {"firetouchinterest", f_null0},
+    {"base64_encode", f_b64encode},
+    {"base64_decode", f_b64decode},
 };
 
 } // namespace

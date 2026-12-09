@@ -13,3 +13,4 @@ roblox/
 local.properties
 *.apk
 dist/
+app/src/main/assets/blocklist.txt

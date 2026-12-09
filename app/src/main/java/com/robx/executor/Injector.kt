@@ -10,7 +10,7 @@ object Injector {
 
     private fun ensureAssets(ctx: Context) {
         val dir = File(ctx.filesDir, "native").apply { mkdirs() }
-        for (name in listOf("librobx.so", "robx-inject")) {
+        for (name in listOf("librobx.so", "robx-inject", "blocklist.txt")) {
             val out = File(dir, name)
             if (!out.exists() || out.length() == 0L) {
                 ctx.assets.open(name).use { input ->
@@ -21,21 +21,34 @@ object Injector {
         }
     }
 
-    fun inject(ctx: Context) {
+    // Random hidden names per launch: nothing stable on disk to fingerprint,
+    // and both files are unlinked right after dlopen (mapping stays alive).
+    private fun stageScript(ctx: Context): String {
+        val dir = File(ctx.filesDir, "native").absolutePath
+        return """
+            mkdir -p $STAGE
+            R=${'$'}(cat /proc/sys/kernel/random/uuid | tr -d '-')
+            LIB="$STAGE/.l${'$'}R"
+            INJ="$STAGE/.i${'$'}R"
+            cp '$dir/librobx.so' "${'$'}LIB"
+            cp '$dir/robx-inject' "${'$'}INJ"
+            [ -f '$dir/blocklist.txt' ] && cp '$dir/blocklist.txt' $STAGE/blocklist.txt
+            chmod 755 "${'$'}INJ"
+            chmod 644 "${'$'}LIB"
+            chcon u:object_r:apk_data_file:s0 "${'$'}LIB" 2>/dev/null || true
+        """.trimIndent()
+    }
+
+    fun start(ctx: Context, onFinished: (Boolean) -> Unit = {}) {
         if (ExecutorBridge.injecting.value) return
         ExecutorBridge.injecting.value = true
         thread {
+            var ok = false
             try {
                 ensureAssets(ctx)
-                val dir = File(ctx.filesDir, "native").absolutePath
                 val script = """
                     set -e
-                    mkdir -p $STAGE
-                    cp '$dir/librobx.so' $STAGE/librobx.so
-                    cp '$dir/robx-inject' $STAGE/robx-inject
-                    chmod 755 $STAGE/robx-inject
-                    chmod 644 $STAGE/librobx.so
-                    chcon u:object_r:apk_data_file:s0 $STAGE/librobx.so 2>/dev/null || true
+                    ${stageScript(ctx)}
                     PID=${'$'}(pidof $PKG | awk '{print ${'$'}1}')
                     if [ -z "${'$'}PID" ]; then
                         monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
@@ -43,19 +56,46 @@ object Injector {
                         PID=${'$'}(pidof $PKG | awk '{print ${'$'}1}')
                     fi
                     [ -n "${'$'}PID" ] || { echo "Roblox is not running"; exit 3; }
-                    $STAGE/robx-inject "${'$'}PID" $STAGE/librobx.so
+                    "${'$'}INJ" "${'$'}PID" "${'$'}LIB"
+                    rm -f "${'$'}LIB" "${'$'}INJ"
+                    monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
                 """.trimIndent()
-                ExecutorBridge.log("requesting root, staging payloads...")
+                ExecutorBridge.log("starting robx · requesting root")
                 val code = runSu(script, null)
-                if (code == 0) {
-                    ExecutorBridge.log("injection complete")
-                } else {
-                    ExecutorBridge.log("injection exited with code $code", 2)
-                }
+                ok = code == 0
+                ExecutorBridge.log(if (ok) "injected · opening Roblox" else "start failed ($code)", if (ok) 0 else 2)
             } catch (t: Throwable) {
-                ExecutorBridge.log("inject error: ${t.message}", 2)
+                ExecutorBridge.log("start error: ${t.message}", 2)
             } finally {
                 ExecutorBridge.injecting.value = false
+                onFinished(ok)
+            }
+        }
+    }
+
+    fun reinject(ctx: Context, onFinished: (Boolean) -> Unit = {}) {
+        if (ExecutorBridge.injecting.value) return
+        ExecutorBridge.injecting.value = true
+        thread {
+            var ok = false
+            try {
+                ensureAssets(ctx)
+                val script = """
+                    set -e
+                    ${stageScript(ctx)}
+                    PID=${'$'}(pidof $PKG | awk '{print ${'$'}1}')
+                    [ -n "${'$'}PID" ] || { echo "Roblox is not running"; exit 3; }
+                    "${'$'}INJ" "${'$'}PID" "${'$'}LIB"
+                    rm -f "${'$'}LIB" "${'$'}INJ"
+                """.trimIndent()
+                val code = runSu(script, null)
+                ok = code == 0
+                ExecutorBridge.log(if (ok) "re-injected" else "re-inject failed ($code)", if (ok) 0 else 2)
+            } catch (t: Throwable) {
+                ExecutorBridge.log("re-inject error: ${t.message}", 2)
+            } finally {
+                ExecutorBridge.injecting.value = false
+                onFinished(ok)
             }
         }
     }

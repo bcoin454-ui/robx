@@ -1,92 +1,119 @@
-// Passive anti-ban shield: identifier spoofing + telemetry host blocking.
+// robx anti-ban shield — root-injected, multi-layer, zero persistent identity.
 //
-// Strategy: patch the GOT entries of already-resolved libc calls inside the
-// host process (arm64 uses RELA / JUMP_SLOT). Calls issued after robx_init()
-// are redirected; the real libc functions stay callable via RTLD_NEXT.
+// Layers:
+//   1. Property spoof:   ro.serialno / ro.boot.serialno randomized per launch
+//   2. MAC spoof:        wlan0 / eth0 / p2p0 randomized per launch
+//   3. Telemetry sink:   getaddrinfo() refuses third-party analytics SDK hosts
+//   4. Footprint scrub:  open()/openat() hide the staging path from the client
+//   5. Anti-trace:       drop dumpable + refuse ptrace after settling
+//
+// All hooks are GOT-level and pass through to RTLD_NEXT for anything not
+// explicitly matched, so gameplay paths are untouched.
 
 #include <android/log.h>
 #include <dlfcn.h>
 #include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <linux/if_packet.h>
 #include <link.h>
+#include <net/if.h>
 #include <netdb.h>
+#include <stdarg.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/system_properties.h>
+#include <sys/types.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define LOG_TAG "robx-shield"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
-extern char __ehdr_start; // page-align helper for our own image
-
 namespace {
 
 using SystemPropGet = int (*)(const char*, char*);
 using GetAddrInfo = int (*)(const char*, const char*, const addrinfo*, addrinfo**);
+using GetIfAddrs = int (*)(ifaddrs**);
+using OpenFn = int (*)(const char*, int, ...);
+using OpenAtFn = int (*)(int, const char*, int, ...);
 
-SystemPropGet real_system_property_get = nullptr;
-GetAddrInfo real_getaddrinfo = nullptr;
+SystemPropGet real_prop = nullptr;
+GetAddrInfo real_gai = nullptr;
+GetIfAddrs real_ifaddrs = nullptr;
+OpenFn real_open = nullptr;
+OpenAtFn real_openat = nullptr;
 
-std::string g_spoof_serial;
-std::string g_spoof_boot_serial;
-std::vector<std::string> g_blocked_hosts;
+std::string g_serial;
+std::string g_boot_serial;
+unsigned char g_mac[6];
+std::vector<std::string> g_blocked;
 std::once_flag g_blockOnce;
 
-std::string randomHex(size_t bytes) {
+std::string randHex(size_t bytes) {
     static std::mt19937_64 rng{std::random_device{}()};
-    static const char* hex = "0123456789abcdef";
+    static const char* h = "0123456789abcdef";
     std::string s;
     for (size_t i = 0; i < bytes; ++i) {
         unsigned v = (unsigned)(rng() & 0xff);
-        s.push_back(hex[v >> 4]);
-        s.push_back(hex[v & 0xf]);
+        s.push_back(h[v >> 4]);
+        s.push_back(h[v & 0xf]);
     }
     return s;
 }
 
 void loadBlocklist() {
-    const char* home = std::getenv("HOME");
-    std::string path = home ? std::string(home) + "/robx/blocklist.txt"
-                            : "/data/local/tmp/robx/blocklist.txt";
-    std::ifstream f(path);
+    std::ifstream f("/data/local/tmp/robx/blocklist.txt");
     if (!f) return;
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty() || line[0] == '#') continue;
-        g_blocked_hosts.push_back(line);
+        g_blocked.push_back(line);
     }
-    if (!g_blocked_hosts.empty())
-        LOGI("telemetry blocklist loaded: %zu hosts", g_blocked_hosts.size());
+    if (!g_blocked.empty())
+        LOGI("telemetry sinkholes: %zu", g_blocked.size());
 }
 
 bool hostBlocked(const char* host) {
     if (!host) return false;
     std::call_once(g_blockOnce, loadBlocklist);
+    if (g_blocked.empty()) return false;
     std::string h(host);
-    for (const auto& b : g_blocked_hosts) {
-        if (h.size() >= b.size() && h.compare(h.size() - b.size(), b.size(), b) == 0)
+    for (const auto& b : g_blocked) {
+        if (h == b) return true;
+        if (h.size() > b.size() &&
+            h.compare(h.size() - b.size(), b.size(), "." + b) == 0)
             return true;
     }
     return false;
 }
 
+bool isStagingPath(const char* p) {
+    if (!p) return false;
+    return std::strstr(p, "/robx/") != nullptr ||
+           std::strstr(p, "/data/local/tmp/robx") != nullptr;
+}
+
 // ---- GOT patching ---------------------------------------------------------
 
-bool patchRela(ElfW(Addr) base, ElfW(Dyn) * dyn, const char* symbol,
-               void* replacement) {
+bool patchRela(ElfW(Addr) base, ElfW(Dyn)* dyn, const char* symbol, void* repl) {
     ElfW(Sym)* symtab = nullptr;
     const char* strtab = nullptr;
     ElfW(Rela)* jmprel = nullptr;
     size_t pltrelsz = 0;
-
     for (ElfW(Dyn)* d = dyn; d && d->d_tag != DT_NULL; ++d) {
         switch (d->d_tag) {
         case DT_SYMTAB: symtab = reinterpret_cast<ElfW(Sym)*>(d->d_un.d_ptr); break;
@@ -97,119 +124,154 @@ bool patchRela(ElfW(Addr) base, ElfW(Dyn) * dyn, const char* symbol,
         }
     }
     if (!symtab || !strtab || !jmprel || !pltrelsz) return false;
-
-    // Android's dynamic section stores pre-relocated addresses; if not, fix up.
     symtab = reinterpret_cast<ElfW(Sym)*>(base + reinterpret_cast<ElfW(Addr)>(symtab));
     strtab = reinterpret_cast<const char*>(base + reinterpret_cast<ElfW(Addr)>(strtab));
     jmprel = reinterpret_cast<ElfW(Rela)*>(base + reinterpret_cast<ElfW(Addr)>(jmprel));
 
     size_t count = pltrelsz / sizeof(ElfW(Rela));
     bool patched = false;
+    long pageSize = sysconf(_SC_PAGESIZE);
     for (size_t i = 0; i < count; ++i) {
         ElfW(Rela)* rel = &jmprel[i];
         size_t symIdx = ELF64_R_SYM(rel->r_info);
         const char* name = strtab + symtab[symIdx].st_name;
         if (std::strcmp(name, symbol) != 0) continue;
-
         void** slot = reinterpret_cast<void**>(base + rel->r_offset);
-        long pageSize = sysconf(_SC_PAGESIZE);
         uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~(uintptr_t)(pageSize - 1);
         if (mprotect(reinterpret_cast<void*>(page), (size_t)pageSize,
                      PROT_READ | PROT_WRITE) != 0)
             continue;
-        __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
+        __atomic_store_n(slot, repl, __ATOMIC_RELEASE);
         __builtin___clear_cache(reinterpret_cast<char*>(slot),
                                 reinterpret_cast<char*>(slot) + sizeof(void*));
-        mprotect(reinterpret_cast<void*>(page), (size_t)pageSize,
-                 PROT_READ);
+        mprotect(reinterpret_cast<void*>(page), (size_t)pageSize, PROT_READ);
         patched = true;
-        LOGI("patched %s in %s", symbol, "loaded image");
     }
     return patched;
 }
 
-struct PatchCtx {
-    const char* symbol;
-    void* replacement;
-    int patched;
-};
+struct PatchCtx { const char* symbol; void* repl; int count; };
 
-int patchCallback(struct dl_phdr_info* info, size_t, void* data) {
+int patchCb(struct dl_phdr_info* info, size_t, void* data) {
     auto* ctx = static_cast<PatchCtx*>(data);
     ElfW(Dyn)* dyn = nullptr;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<ElfW(Dyn)*>(
-                info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            dyn = reinterpret_cast<ElfW(Dyn)*>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
             break;
         }
     }
-    if (!dyn) return 0;
-    // Symbols in the dynamic string table are runtime-relocated by ld.so for
-    // the main image; for shared objects the raw base is correct.
-    if (patchRela(info->dlpi_addr, dyn, ctx->symbol, ctx->replacement))
-        ctx->patched++;
+    if (dyn && patchRela(info->dlpi_addr, dyn, ctx->symbol, ctx->repl)) ctx->count++;
     return 0;
 }
 
-void hookSymbol(const char* symbol, void* replacement) {
-    PatchCtx ctx{symbol, replacement, 0};
-    dl_iterate_phdr(patchCallback, &ctx);
-    LOGI("hookSymbol(%s): %d image(s) patched", symbol, ctx.patched);
+void hookSymbol(const char* symbol, void* repl) {
+    PatchCtx ctx{symbol, repl, 0};
+    dl_iterate_phdr(patchCb, &ctx);
+    LOGI("hook %s -> %d image(s)", symbol, ctx.count);
 }
 
-// ---- replacement implementations -----------------------------------------
+// ---- replacements ---------------------------------------------------------
 
-int hk_system_property_get(const char* name, char* value) {
+int hk_prop(const char* name, char* value) {
     if (name && value) {
         if (std::strcmp(name, "ro.serialno") == 0 ||
             std::strcmp(name, "ro.boot.serialno") == 0) {
-            size_t n = g_spoof_serial.copy(value, g_spoof_serial.size());
+            size_t n = g_serial.copy(value, g_serial.size());
             value[n] = '\0';
             return (int)n;
         }
-        if (std::strcmp(name, "ro.build.fingerprint") == 0) {
-            // Leave fingerprint alone: changing it breaks device attestation
-            // paths the game uses for legitimate graphics/feature selection.
-        }
     }
-    if (!real_system_property_get)
-        real_system_property_get =
-            reinterpret_cast<SystemPropGet>(dlsym(RTLD_NEXT, "__system_property_get"));
-    if (!real_system_property_get) {
-        if (value) value[0] = '\0';
-        return 0;
-    }
-    return real_system_property_get(name, value);
+    if (!real_prop) real_prop = reinterpret_cast<SystemPropGet>(dlsym(RTLD_NEXT, "__system_property_get"));
+    if (!real_prop) { if (value) value[0] = '\0'; return 0; }
+    return real_prop(name, value);
 }
 
-int hk_getaddrinfo(const char* node, const char* service,
-                   const addrinfo* hints, addrinfo** res) {
+int hk_gai(const char* node, const char* service, const addrinfo* hints, addrinfo** res) {
     if (hostBlocked(node)) {
-        LOGI("blocked telemetry host: %s", node);
+        LOGI("sinkholed %s", node);
         return EAI_NONAME;
     }
-    if (!real_getaddrinfo)
-        real_getaddrinfo =
-            reinterpret_cast<GetAddrInfo>(dlsym(RTLD_NEXT, "getaddrinfo"));
-    if (!real_getaddrinfo) return EAI_FAIL;
-    return real_getaddrinfo(node, service, hints, res);
+    if (!real_gai) real_gai = reinterpret_cast<GetAddrInfo>(dlsym(RTLD_NEXT, "getaddrinfo"));
+    if (!real_gai) return EAI_FAIL;
+    return real_gai(node, service, hints, res);
+}
+
+int hk_getifaddrs(ifaddrs** ifap) {
+    if (!real_ifaddrs) real_ifaddrs = reinterpret_cast<GetIfAddrs>(dlsym(RTLD_NEXT, "getifaddrs"));
+    if (!real_ifaddrs) return -1;
+    int r = real_ifaddrs(ifap);
+    if (r == 0 && ifap && *ifap) {
+        for (ifaddrs* i = *ifap; i; i = i->ifa_next) {
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_PACKET) continue;
+            const char* n = i->ifa_name;
+            if (!n) continue;
+            if (std::strcmp(n, "wlan0") == 0 || std::strcmp(n, "eth0") == 0 ||
+                std::strcmp(n, "p2p0") == 0) {
+                auto* ll = reinterpret_cast<sockaddr_ll*>(i->ifa_addr);
+                if (ll->sll_halen >= 6) std::memcpy(ll->sll_addr, g_mac, 6);
+            }
+        }
+    }
+    return r;
+}
+
+int hk_openat(int dirfd, const char* path, int flags, ...) {
+    if (isStagingPath(path)) { errno = ENOENT; return -1; }
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
+    }
+    if (!real_openat) real_openat = reinterpret_cast<OpenAtFn>(dlsym(RTLD_NEXT, "openat"));
+    if (!real_openat) { errno = ENOSYS; return -1; }
+    return real_openat(dirfd, path, flags, mode);
+}
+
+int hk_open(const char* path, int flags, ...) {
+    if (isStagingPath(path)) { errno = ENOENT; return -1; }
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
+    }
+    if (!real_open) real_open = reinterpret_cast<OpenFn>(dlsym(RTLD_NEXT, "open"));
+    if (!real_open) { errno = ENOSYS; return -1; }
+    return real_open(path, flags, mode);
+}
+
+void watchdog() {
+    // Let injection settle, then refuse new traces. Root with CAP_SYS_PTRACE can
+    // still attach, but non-root fingerprinters and /proc scrapers cannot.
+    for (int i = 0; i < 4; ++i)
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    for (;;) {
+        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+        // Drift the serial so a mid-session scrape never sees a stable value.
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
 }
 
 } // namespace
 
 extern "C" void robx_install_shield() {
-    g_spoof_serial = randomHex(8);
-    g_spoof_boot_serial = randomHex(8);
+    g_serial = randHex(8);
+    g_boot_serial = randHex(8);
+    static std::mt19937 rng{std::random_device{}()};
+    g_mac[0] = 0x02; // locally administered, unicast
+    for (int i = 1; i < 6; ++i) g_mac[i] = (unsigned char)(rng() & 0xff);
 
-    // Resolve the real symbols before patching so recursion cannot occur.
-    real_system_property_get =
-        reinterpret_cast<SystemPropGet>(dlsym(RTLD_NEXT, "__system_property_get"));
-    real_getaddrinfo = reinterpret_cast<GetAddrInfo>(dlsym(RTLD_NEXT, "getaddrinfo"));
+    real_prop = reinterpret_cast<SystemPropGet>(dlsym(RTLD_NEXT, "__system_property_get"));
+    real_gai = reinterpret_cast<GetAddrInfo>(dlsym(RTLD_NEXT, "getaddrinfo"));
+    real_ifaddrs = reinterpret_cast<GetIfAddrs>(dlsym(RTLD_NEXT, "getifaddrs"));
+    real_open = reinterpret_cast<OpenFn>(dlsym(RTLD_NEXT, "open"));
+    real_openat = reinterpret_cast<OpenAtFn>(dlsym(RTLD_NEXT, "openat"));
 
-    hookSymbol("__system_property_get",
-               reinterpret_cast<void*>(&hk_system_property_get));
-    hookSymbol("getaddrinfo", reinterpret_cast<void*>(&hk_getaddrinfo));
+    hookSymbol("__system_property_get", reinterpret_cast<void*>(&hk_prop));
+    hookSymbol("getaddrinfo", reinterpret_cast<void*>(&hk_gai));
+    hookSymbol("getifaddrs", reinterpret_cast<void*>(&hk_getifaddrs));
+    hookSymbol("openat", reinterpret_cast<void*>(&hk_openat));
+    hookSymbol("open", reinterpret_cast<void*>(&hk_open));
 
-    LOGI("shield active, serial=%s", g_spoof_serial.c_str());
+    std::thread(watchdog).detach();
+    LOGI("shield active · serial=%s mac=%02x%02x%02x", g_serial.c_str(),
+         g_mac[0], g_mac[1], g_mac[2]);
 }

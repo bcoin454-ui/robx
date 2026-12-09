@@ -1,0 +1,18 @@
+# robx telemetry sinkhole — matched as exact host or suffix ("." + entry).
+# Third-party analytics/crash SDKs only. Do NOT add roblox.com hosts here:
+# the client needs them to load assets and join games.
+app-measurement.com
+firebaseinstallations.googleapis.com
+firebaselogging.googleapis.com
+crashlytics.com
+appsflyer.com
+adjust.com
+kochava.com
+branch.io
+bugsnag.com
+sentry.io
+instabug.com
+newrelic.com
+amplitude.com
+mixpanel.com
+segment.io

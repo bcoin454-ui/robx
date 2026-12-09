@@ -79,6 +79,7 @@ jobs:
           cp artifacts/native/librobx.so app/src/main/assets/
           cp artifacts/native/robx-inject app/src/main/assets/
           cp artifacts/roblox-meta/version.json app/src/main/assets/
+          cp scripts/blocklist.txt app/src/main/assets/
           ls -l app/src/main/assets
       - name: Ensure SDK components
         run: |
