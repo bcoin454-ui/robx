@@ -1,8 +1,9 @@
 #!/system/bin/sh
-# Root launcher, module-free, stealth staging inside the Roblox data dir.
+# Root launcher, module-free. Global staging in /data/local/tmp/robx.
 # Run from Termux:  su -c sh scripts/root_inject.sh
 set -e
 
+STAGE="/data/local/tmp/robx"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 LIB_SRC="$HERE/librobx.so"
@@ -17,44 +18,25 @@ BL_SRC="$HERE/blocklist.txt"
 
 PM="$(command -v pm 2>/dev/null || echo /system/bin/pm)"
 PIDOF="$(command -v pidof 2>/dev/null || echo /system/bin/pidof)"
-PKG="$("$PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | grep -i client | head -1)"
-[ -n "$PKG" ] || PKG="$("$PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | head -1)"
+PKG="$("$PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | grep -i client | head -1 || true)"
+[ -n "$PKG" ] || PKG="$("$PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | head -1 || true)"
 [ -n "$PKG" ] || PKG="com.roblox.client"
-DUMPSYS="$(command -v dumpsys 2>/dev/null || echo /system/bin/dumpsys)"
-DATA="$("$DUMPSYS" package "$PKG" 2>/dev/null | sed -n 's/.*dataDir=\([^ ]*\).*/\1/p' | head -1)"
-if [ -z "$DATA" ] || [ ! -d "$DATA" ]; then
-    DATA=""
-    for d in /data/user/*/"$PKG" /data/data/"$PKG"; do
-        [ -d "$d" ] && DATA="$d" && break
-    done
-fi
-APP="$DATA"
-if [ -z "$APP" ] || [ ! -d "$APP" ]; then
-    echo "[!] Roblox data dir not found for '$PKG'; probing:"
-    ls -d /data/user/*/"$PKG" /data/data/"$PKG" 2>/dev/null
-    "$PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox
-    exit 1
-fi
-echo "[*] target $PKG @ $APP"
+echo "[*] target $PKG"
 
-APPUID="$(stat -c %u "$APP")"
-IPC="$APP/robx"
-mkdir -p "$IPC/queue" "$IPC/done"
+mkdir -p "$STAGE/queue" "$STAGE/done"
+chmod 777 "$STAGE" "$STAGE/queue" "$STAGE/done"
+rm -f "$STAGE/alive" "$STAGE/exec.log"
+
 R="$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-')"
-LIB="$APP/robx_$R.so"
-INJ="$APP/robx_i_$R"
+LIB="$STAGE/.l$R"
+INJ="$STAGE/.i$R"
 
 cp -f "$LIB_SRC" "$LIB"
 cp -f "$INJ_SRC" "$INJ"
-[ -n "$BL_SRC" ] && [ -f "$BL_SRC" ] && cp -f "$BL_SRC" "$IPC/blocklist.txt"
-
-chown "$APPUID:$APPUID" "$LIB" "$IPC/blocklist.txt" "$IPC" "$IPC/queue" "$IPC/done" 2>/dev/null || true
-chmod 700 "$INJ"
-chmod 600 "$LIB"
-chmod 777 "$IPC" "$IPC/queue" "$IPC/done"
-chmod 600 "$IPC/blocklist.txt" 2>/dev/null || true
-restorecon "$LIB" "$IPC" 2>/dev/null || true
-rm -f "$IPC/alive" "$IPC/exec.log"
+[ -n "$BL_SRC" ] && [ -f "$BL_SRC" ] && cp -f "$BL_SRC" "$STAGE/blocklist.txt"
+chmod 755 "$INJ"
+chmod 644 "$LIB"
+chmod 644 "$STAGE/blocklist.txt" 2>/dev/null || true
 
 if ! "$PIDOF" "$PKG" >/dev/null 2>&1; then
     echo "[*] starting $PKG"
