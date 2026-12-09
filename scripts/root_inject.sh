@@ -3,7 +3,6 @@
 # Run from Termux:  su -c sh scripts/root_inject.sh
 set -e
 
-PKG="com.roblox.client"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 LIB_SRC="$HERE/librobx.so"
@@ -16,9 +15,19 @@ BL_SRC="$HERE/blocklist.txt"
 [ -f "$LIB_SRC" ] || { echo "[!] librobx.so not found"; exit 1; }
 [ -f "$INJ_SRC" ] || { echo "[!] robx-inject not found"; exit 1; }
 
+PM="$(command -v pm 2>/dev/null || echo /system/bin/pm)"
+PIDOF="$(command -v pidof 2>/dev/null || echo /system/bin/pidof)"
+PKG="$("$PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | grep -i client | head -1)"
+[ -n "$PKG" ] || PKG="$("$PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | head -1)"
+[ -n "$PKG" ] || PKG="com.roblox.client"
 APP="/data/user/0/$PKG"
 [ -d "$APP" ] || APP="/data/data/$PKG"
-[ -d "$APP" ] || { echo "[!] $PKG data dir not found (is it installed?)"; exit 1; }
+if [ ! -d "$APP" ]; then
+    echo "[!] Roblox data dir not found for '$PKG'; installed roblox packages:"
+    "$PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox
+    exit 1
+fi
+echo "[*] target $PKG @ $APP"
 
 APPUID="$(stat -c %u "$APP")"
 IPC="$APP/robx"
@@ -39,13 +48,13 @@ chmod 600 "$IPC/blocklist.txt" 2>/dev/null || true
 restorecon "$LIB" "$IPC" 2>/dev/null || true
 rm -f "$IPC/alive" "$IPC/exec.log"
 
-if ! pidof "$PKG" >/dev/null 2>&1; then
+if ! "$PIDOF" "$PKG" >/dev/null 2>&1; then
     echo "[*] starting $PKG"
     monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
     sleep 6
 fi
 
-PID="$(pidof "$PKG" | awk '{print $1}')"
+PID="$("$PIDOF" "$PKG" | awk '{print $1}')"
 [ -n "$PID" ] || { echo "[!] $PKG is not running"; exit 1; }
 
 echo "[*] injecting into $PKG (pid $PID)"

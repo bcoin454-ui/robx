@@ -5,7 +5,9 @@ import java.io.File
 import kotlin.concurrent.thread
 
 object Injector {
-    private const val PKG = "com.roblox.client"
+    // Preferred package; discovery overrides it if Roblox is installed under a
+    // variant id (region/beta builds, renamed clients, etc.).
+    private const val DEFAULT_PKG = "com.roblox.client"
 
     private fun ensureAssets(ctx: Context) {
         val dir = File(ctx.filesDir, "native").apply { mkdirs() }
@@ -20,14 +22,30 @@ object Injector {
         }
     }
 
-    // Everything the injected process touches lives in the Roblox package data
-    // dir: correct SELinux label, correct owner, no shell_data_file cross-talk.
+    // Resolve the real Roblox package + its data dir. This is why a hardcoded
+    // path can fail: the installed id is not always com.roblox.client.
+    private fun prelude(): String = """
+        PM=${'$'}(command -v pm 2>/dev/null || echo /system/bin/pm)
+        PIDOF=${'$'}(command -v pidof 2>/dev/null || echo /system/bin/pidof)
+        MONKEY=${'$'}(command -v monkey 2>/dev/null || echo /system/bin/monkey)
+        PKG=${'$'}("${'$'}PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | grep -i client | head -1)
+        [ -n "${'$'}PKG" ] || PKG=${'$'}("${'$'}PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | head -1)
+        [ -n "${'$'}PKG" ] || PKG=$DEFAULT_PKG
+        APP=/data/user/0/${'$'}PKG
+        [ -d "${'$'}APP" ] || APP=/data/data/${'$'}PKG
+        if [ ! -d "${'$'}APP" ]; then
+            echo "roblox data dir not found for '${'$'}PKG'"
+            "${'$'}PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox
+            exit 4
+        fi
+        APPUID=${'$'}(stat -c %u "${'$'}APP")
+        echo "target ${'$'}PKG @ ${'$'}APP (uid ${'$'}APPUID)"
+    """.trimIndent()
+
     private fun appSetup(ctx: Context): String {
         val dir = File(ctx.filesDir, "native").absolutePath
         return """
-            APP=/data/user/0/$PKG
-            [ -d "${'$'}APP" ] || APP=/data/data/$PKG
-            APPUID=${'$'}(stat -c %u "${'$'}APP")
+            ${prelude()}
             IPC="${'$'}APP/robx"
             mkdir -p "${'$'}IPC/queue" "${'$'}IPC/done"
             R=${'$'}(cat /proc/sys/kernel/random/uuid | tr -d '-')
@@ -56,16 +74,16 @@ object Injector {
                 val script = """
                     set -e
                     ${appSetup(ctx)}
-                    PID=${'$'}(pidof $PKG | awk '{print ${'$'}1}')
+                    PID=${'$'}("${'$'}PIDOF" "${'$'}PKG" | awk '{print ${'$'}1}')
                     if [ -z "${'$'}PID" ]; then
-                        monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+                        "${'$'}MONKEY" -p "${'$'}PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
                         sleep 6
-                        PID=${'$'}(pidof $PKG | awk '{print ${'$'}1}')
+                        PID=${'$'}("${'$'}PIDOF" "${'$'}PKG" | awk '{print ${'$'}1}')
                     fi
                     [ -n "${'$'}PID" ] || { echo "Roblox is not running"; exit 3; }
                     "${'$'}INJ" "${'$'}PID" "${'$'}LIB"
                     rm -f "${'$'}LIB" "${'$'}INJ"
-                    monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+                    "${'$'}MONKEY" -p "${'$'}PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
                 """.trimIndent()
                 ExecutorBridge.log("starting robx · requesting root")
                 val code = runSu(script, null)
@@ -90,7 +108,7 @@ object Injector {
                 val script = """
                     set -e
                     ${appSetup(ctx)}
-                    PID=${'$'}(pidof $PKG | awk '{print ${'$'}1}')
+                    PID=${'$'}("${'$'}PIDOF" "${'$'}PKG" | awk '{print ${'$'}1}')
                     [ -n "${'$'}PID" ] || { echo "Roblox is not running"; exit 3; }
                     "${'$'}INJ" "${'$'}PID" "${'$'}LIB"
                     rm -f "${'$'}LIB" "${'$'}INJ"
@@ -122,8 +140,7 @@ object Injector {
             try {
                 val name = "q-${System.currentTimeMillis()}.lua"
                 val cmd = """
-                    APP=/data/user/0/$PKG
-                    [ -d "${'$'}APP" ] || APP=/data/data/$PKG
+                    ${prelude()}
                     IPC="${'$'}APP/robx"
                     mkdir -p "${'$'}IPC/queue"
                     chmod 777 "${'$'}IPC" "${'$'}IPC/queue" 2>/dev/null || true
@@ -138,8 +155,7 @@ object Injector {
                 Thread.sleep(1500)
                 runSu(
                     """
-                    APP=/data/user/0/$PKG
-                    [ -d "${'$'}APP" ] || APP=/data/data/$PKG
+                    ${prelude()}
                     IPC="${'$'}APP/robx"
                     if [ -f "${'$'}IPC/exec.log" ]; then tail -n 4 "${'$'}IPC/exec.log";
                     else echo 'NO_WATCHER: not injected — press START / Re-inject first'; fi
@@ -152,8 +168,6 @@ object Injector {
         }
     }
 
-    // Root managers do not agree on where `su` lives and the app PATH is not
-    // guaranteed to include it. Probe the known locations, plus a bare "su".
     private val suCandidates = listOf(
         "/system/bin/su",
         "/system/xbin/su",
@@ -172,7 +186,7 @@ object Injector {
             val process = try {
                 ProcessBuilder(bin, "-c", command).redirectErrorStream(true).start()
             } catch (_: Throwable) {
-                continue // not runnable here, try the next location
+                continue
             }
             if (stdin != null) {
                 process.outputStream.use { it.write(stdin.toByteArray()); it.flush() }
