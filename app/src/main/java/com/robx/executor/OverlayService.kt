@@ -34,7 +34,7 @@ class OverlayService : Service() {
 
     private val tabViews = arrayOfNulls<View>(4)
     private val tabButtons = ArrayList<TextView>()
-    private lateinit var consoleText: TextView
+    private var consoleText: TextView? = null
     private val consoleBuf = StringBuilder()
     private val main = Handler(Looper.getMainLooper())
 
@@ -282,29 +282,30 @@ class OverlayService : Service() {
 
     private fun buildConsole(): View {
         val scroll = ScrollView(this)
-        consoleText = TextView(this).apply {
+        val tv = TextView(this).apply {
             setTextColor(green)
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setPadding(dp(12), dp(8), dp(12), dp(10))
             setTextIsSelectable(true)
         }
-        scroll.addView(consoleText)
-        synchronized(consoleBuf) { consoleText.text = consoleBuf.toString() }
+        consoleText = tv
+        scroll.addView(tv)
+        synchronized(consoleBuf) { tv.text = consoleBuf.toString() }
         return scroll
     }
 
     private fun appendConsole(line: ExecutorBridge.Line) {
         if (line.id == -1L) {
             synchronized(consoleBuf) { consoleBuf.setLength(0) }
-            consoleText.text = ""
+            consoleText?.text = ""
             return
         }
         synchronized(consoleBuf) {
             consoleBuf.append(line.text).append('\n')
             if (consoleBuf.length > 40000) consoleBuf.delete(0, 20000)
         }
-        consoleText.text = consoleBuf.toString()
+        consoleText?.text = consoleBuf.toString()
     }
 
     private fun buildSettings(): View {
@@ -312,6 +313,9 @@ class OverlayService : Service() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(6), dp(12), dp(12))
         }
+        col.addView(action("Check root", "verify su + SELinux state", cyan) {
+            Injector.checkRoot()
+        })
         col.addView(action("Re-inject", "attach to the running client", green) {
             Injector.reinject(this)
         })
@@ -322,7 +326,8 @@ class OverlayService : Service() {
             }
         })
         col.addView(action("Clear console", "wipe the buffer", dim) {
-            consoleText.post { synchronized(consoleBuf) { consoleBuf.setLength(0) }; consoleText.text = "" }
+            synchronized(consoleBuf) { consoleBuf.setLength(0) }
+            consoleText?.text = ""
         })
         col.addView(action("Hide menu", "keep the bubble", purple) { togglePanel(false) })
         return col

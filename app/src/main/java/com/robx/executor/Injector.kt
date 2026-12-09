@@ -107,6 +107,16 @@ object Injector {
         }
     }
 
+    fun checkRoot() {
+        thread {
+            val code = runSu(
+                "echo uid=${'$'}(id -u); echo selinux=${'$'}(getenforce 2>/dev/null); echo root-ok",
+                null
+            )
+            if (code != 0) ExecutorBridge.log("root check failed ($code)", 2)
+        }
+    }
+
     fun execute(script: String) {
         thread {
             try {
@@ -142,18 +152,42 @@ object Injector {
         }
     }
 
+    // Root managers do not agree on where `su` lives and the app PATH is not
+    // guaranteed to include it. Probe the known locations, plus a bare "su".
+    private val suCandidates = listOf(
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/debug_ramdisk/su",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ksud/su",
+        "/data/adb/magisk/su",
+        "/data/adb/ap/bin/su",
+        "su"
+    )
+
     private fun runSu(command: String, stdin: String?): Int {
-        val process = ProcessBuilder("su", "-c", command)
-            .redirectErrorStream(true)
-            .start()
-        if (stdin != null) {
-            process.outputStream.use { it.write(stdin.toByteArray()); it.flush() }
-        } else {
-            runCatching { process.outputStream.close() }
+        for (bin in suCandidates) {
+            if (bin != "su" && !File(bin).exists()) continue
+            val process = try {
+                ProcessBuilder(bin, "-c", command).redirectErrorStream(true).start()
+            } catch (_: Throwable) {
+                continue // not runnable here, try the next location
+            }
+            if (stdin != null) {
+                process.outputStream.use { it.write(stdin.toByteArray()); it.flush() }
+            } else {
+                runCatching { process.outputStream.close() }
+            }
+            process.inputStream.bufferedReader().forEachLine { line ->
+                if (line.isNotBlank()) ExecutorBridge.log(line)
+            }
+            return process.waitFor()
         }
-        process.inputStream.bufferedReader().forEachLine { line ->
-            if (line.isNotBlank()) ExecutorBridge.log(line)
-        }
-        return process.waitFor()
+        ExecutorBridge.log(
+            "root shell not found: no su binary. Grant root in Magisk/KernelSU " +
+                "and allow R0BX, then retry.", 2
+        )
+        return -1
     }
 }
