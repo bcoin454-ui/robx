@@ -5,7 +5,6 @@ import java.io.File
 import kotlin.concurrent.thread
 
 object Injector {
-    private const val STAGE = "/data/local/tmp/robx"
     private const val PKG = "com.roblox.client"
 
     private fun ensureAssets(ctx: Context) {
@@ -21,23 +20,29 @@ object Injector {
         }
     }
 
-    // Random hidden names per launch: nothing stable on disk to fingerprint,
-    // and both files are unlinked right after dlopen (mapping stays alive).
-    private fun stageScript(ctx: Context): String {
+    // Everything the injected process touches lives in the Roblox package data
+    // dir: correct SELinux label, correct owner, no shell_data_file cross-talk.
+    private fun appSetup(ctx: Context): String {
         val dir = File(ctx.filesDir, "native").absolutePath
         return """
-            mkdir -p $STAGE $STAGE/queue $STAGE/done
-            chmod 777 $STAGE $STAGE/queue $STAGE/done
-            rm -f $STAGE/alive $STAGE/exec.log
+            APP=/data/user/0/$PKG
+            [ -d "${'$'}APP" ] || APP=/data/data/$PKG
+            APPUID=${'$'}(stat -c %u "${'$'}APP")
+            IPC="${'$'}APP/robx"
+            mkdir -p "${'$'}IPC/queue" "${'$'}IPC/done"
             R=${'$'}(cat /proc/sys/kernel/random/uuid | tr -d '-')
-            LIB="$STAGE/.l${'$'}R"
-            INJ="$STAGE/.i${'$'}R"
+            LIB="${'$'}APP/robx_${'$'}R.so"
+            INJ="${'$'}APP/robx_i_${'$'}R"
             cp '$dir/librobx.so' "${'$'}LIB"
             cp '$dir/robx-inject' "${'$'}INJ"
-            [ -f '$dir/blocklist.txt' ] && cp '$dir/blocklist.txt' $STAGE/blocklist.txt
-            chmod 755 "${'$'}INJ"
-            chmod 644 "${'$'}LIB"
-            chcon u:object_r:apk_data_file:s0 "${'$'}LIB" 2>/dev/null || true
+            cp '$dir/blocklist.txt' "${'$'}IPC/blocklist.txt" 2>/dev/null || true
+            chown "${'$'}APPUID:${'$'}APPUID" "${'$'}LIB" "${'$'}IPC/blocklist.txt" "${'$'}IPC" "${'$'}IPC/queue" "${'$'}IPC/done" 2>/dev/null || true
+            chmod 700 "${'$'}INJ"
+            chmod 600 "${'$'}LIB"
+            chmod 777 "${'$'}IPC" "${'$'}IPC/queue" "${'$'}IPC/done"
+            chmod 600 "${'$'}IPC/blocklist.txt" 2>/dev/null || true
+            restorecon "${'$'}LIB" "${'$'}IPC" 2>/dev/null || true
+            rm -f "${'$'}IPC/alive" "${'$'}IPC/exec.log"
         """.trimIndent()
     }
 
@@ -50,7 +55,7 @@ object Injector {
                 ensureAssets(ctx)
                 val script = """
                     set -e
-                    ${stageScript(ctx)}
+                    ${appSetup(ctx)}
                     PID=${'$'}(pidof $PKG | awk '{print ${'$'}1}')
                     if [ -z "${'$'}PID" ]; then
                         monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
@@ -84,7 +89,7 @@ object Injector {
                 ensureAssets(ctx)
                 val script = """
                     set -e
-                    ${stageScript(ctx)}
+                    ${appSetup(ctx)}
                     PID=${'$'}(pidof $PKG | awk '{print ${'$'}1}')
                     [ -n "${'$'}PID" ] || { echo "Roblox is not running"; exit 3; }
                     "${'$'}INJ" "${'$'}PID" "${'$'}LIB"
@@ -106,7 +111,14 @@ object Injector {
         thread {
             try {
                 val name = "q-${System.currentTimeMillis()}.lua"
-                val cmd = "mkdir -p $STAGE/queue && chmod 777 $STAGE/queue && cat > $STAGE/queue/$name"
+                val cmd = """
+                    APP=/data/user/0/$PKG
+                    [ -d "${'$'}APP" ] || APP=/data/data/$PKG
+                    IPC="${'$'}APP/robx"
+                    mkdir -p "${'$'}IPC/queue"
+                    chmod 777 "${'$'}IPC" "${'$'}IPC/queue" 2>/dev/null || true
+                    cat > "${'$'}IPC/queue/$name"
+                """.trimIndent()
                 val code = runSu(cmd, script)
                 if (code != 0) {
                     ExecutorBridge.log("queue failed with code $code", 2)
@@ -115,8 +127,13 @@ object Injector {
                 ExecutorBridge.log("queued $name · waiting for watcher")
                 Thread.sleep(1500)
                 runSu(
-                    "if [ -f $STAGE/exec.log ]; then tail -n 4 $STAGE/exec.log; " +
-                        "else echo 'NO_WATCHER: not injected — press START / Re-inject first'; fi",
+                    """
+                    APP=/data/user/0/$PKG
+                    [ -d "${'$'}APP" ] || APP=/data/data/$PKG
+                    IPC="${'$'}APP/robx"
+                    if [ -f "${'$'}IPC/exec.log" ]; then tail -n 4 "${'$'}IPC/exec.log";
+                    else echo 'NO_WATCHER: not injected — press START / Re-inject first'; fi
+                    """.trimIndent(),
                     null
                 )
             } catch (t: Throwable) {

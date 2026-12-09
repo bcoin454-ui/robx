@@ -70,9 +70,24 @@ jobject currentActivity(JNIEnv* env) {
     return app;
 }
 
+// IPC root lives inside the Roblox package data dir so the injected process
+// (Roblox uid, own SELinux label) can read/write it without crossing into
+// shell_data_file. Derived from our own cmdline.
+std::string ipcRoot() {
+    std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
+    std::string pkg;
+    if (cmdline && std::getline(cmdline, pkg, '\0') && !pkg.empty()) {
+        auto colon = pkg.find(':');
+        if (colon != std::string::npos) pkg = pkg.substr(0, colon);
+        return "/data/data/" + pkg + "/robx";
+    }
+    return "/data/local/tmp/robx";
+}
+
 void appendExecLog(const std::string& name, bool ok, const std::string& err) {
-    // World-readable result file so the companion app can show real outcomes.
-    FILE* fp = std::fopen("/data/local/tmp/robx/exec.log", "a");
+    // Result file so the companion app can show real outcomes.
+    std::string path = ipcRoot() + "/exec.log";
+    FILE* fp = std::fopen(path.c_str(), "a");
     if (!fp) return;
     if (ok)
         std::fprintf(fp, "OK %s\n", name.c_str());
@@ -283,6 +298,8 @@ extern "C" JNIEXPORT void robx_init() {
     std::thread([] {
         // Footprint scrub: the mapping survives unlink, the on-disk artifact
         // does not. Re-staging happens on every launch.
+        const std::string stage = ipcRoot();
+        unlink((stage + "/robx.so").c_str());
         unlink("/data/local/tmp/robx/librobx.so");
         unlink("/data/local/tmp/robx/robx-inject");
 
@@ -300,10 +317,8 @@ extern "C" JNIEXPORT void robx_init() {
         for (const auto& s : scripts) runScriptFile(s);
 
         // Queue watcher: the companion app drops .lua files here (as root);
-        // we execute them in the live VM and archive to done/. The staging
-        // dir is pre-created 0777 by the root launcher so this process (the
-        // Roblox uid) can read/write across the uid boundary.
-        const std::string stage = "/data/local/tmp/robx";
+        // we execute them in the live VM and archive to done/. Everything is
+        // inside our own data dir, so no shell_data_file cross-domain access.
         const std::string queue = stage + "/queue";
         const std::string done = stage + "/done";
         std::filesystem::create_directories(queue, ec);

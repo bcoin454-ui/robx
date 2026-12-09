@@ -72,6 +72,14 @@ private fun readEngine(ctx: Context): EngineInfo = try {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching {
+            val f = java.io.File(filesDir, "crash.log")
+            if (f.exists()) {
+                val tail = f.readText().lineSequence().take(4).joinToString(" ")
+                ExecutorBridge.log("last crash: ${tail.take(220)}", 2)
+                f.delete()
+            }
+        }
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(

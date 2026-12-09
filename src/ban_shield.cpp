@@ -75,13 +75,33 @@ std::string randHex(size_t bytes) {
     return s;
 }
 
+std::string appIpcRoot() {
+    std::ifstream c("/proc/self/cmdline", std::ios::binary);
+    std::string pkg;
+    if (c && std::getline(c, pkg, '\0') && !pkg.empty()) {
+        auto colon = pkg.find(':');
+        if (colon != std::string::npos) pkg = pkg.substr(0, colon);
+        return "/data/data/" + pkg + "/robx";
+    }
+    return "/data/local/tmp/robx";
+}
+
 void loadBlocklist() {
-    std::ifstream f("/data/local/tmp/robx/blocklist.txt");
-    if (!f) return;
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        g_blocked.push_back(line);
+    std::ifstream f(appIpcRoot() + "/blocklist.txt");
+    if (!f) {
+        std::ifstream alt("/data/local/tmp/robx/blocklist.txt");
+        if (!alt) return;
+        std::string line;
+        while (std::getline(alt, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            g_blocked.push_back(line);
+        }
+    } else {
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            g_blocked.push_back(line);
+        }
     }
     if (!g_blocked.empty())
         LOGI("telemetry sinkholes: %zu", g_blocked.size());

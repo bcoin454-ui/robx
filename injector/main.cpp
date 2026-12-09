@@ -1,12 +1,12 @@
 // robx-inject — root-only, module-free injector for Android arm64.
 //
-// Attaches to the target process with ptrace, allocates a page in the target,
-// and performs remote dlopen()/dlsym()/call to load librobx.so and invoke its
-// robx_init() entrypoint. Runs the injected library inside the live Roblox
-// process. No Magisk/Zygisk, no repackaged APK.
+// Attaches with ptrace, allocates a RW scratch page + private stack in the
+// target, and performs remote dlopen()/dlsym()/call to load librobx.so and
+// invoke robx_init(). No Magisk/Zygisk, no repackaged APK.
 //
-// Usage (as root):
-//   robx-inject <pid> <absolute path to librobx.so>
+// Symbol resolution is dladdr-based: each local symbol's owning module is
+// found, the same module's base is located in the target via /proc/pid/maps,
+// and the offset is transplanted. This survives libdl-vs-linker differences.
 
 #include <asm/ptrace.h>
 #include <dlfcn.h>
@@ -18,31 +18,35 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <sstream>
 #include <string>
 
 namespace {
 
 struct user_pt_regs g_saved{};
+uintptr_t g_stackTop = 0;
 
-long ptraceGetRegs(pid_t pid, user_pt_regs& regs) {
+long getRegs(pid_t pid, user_pt_regs& regs) {
     iovec iov{&regs, sizeof(regs)};
     return ptrace(PTRACE_GETREGSET, pid, (void*)NT_PRSTATUS, &iov);
 }
-
-long ptraceSetRegs(pid_t pid, const user_pt_regs& regs) {
+long setRegs(pid_t pid, const user_pt_regs& regs) {
     iovec iov{const_cast<user_pt_regs*>(&regs), sizeof(regs)};
     return ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &iov);
 }
 
-// Returns the load base of a module whose path contains `needle`.
+std::string baseName(const char* path) {
+    if (!path) return "";
+    const char* s = std::strrchr(path, '/');
+    return s ? std::string(s + 1) : std::string(path);
+}
+
 uintptr_t moduleBase(pid_t pid, const std::string& needle) {
-    std::string mapsPath = "/proc/" + std::to_string(pid) + "/maps";
-    std::ifstream maps(mapsPath);
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
     std::string line;
     while (std::getline(maps, line)) {
         if (line.find(needle) == std::string::npos) continue;
@@ -56,28 +60,46 @@ uintptr_t moduleBase(pid_t pid, const std::string& needle) {
     return 0;
 }
 
-uintptr_t localAddr(const char* sym) {
-    return reinterpret_cast<uintptr_t>(dlsym(RTLD_DEFAULT, sym));
+// Resolve `<sym>` in the target by transplanting our own module-relative addr.
+uintptr_t resolveRemote(pid_t pid, const char* sym, const char** where = nullptr) {
+    void* local = dlsym(RTLD_DEFAULT, sym);
+    if (!local) return 0;
+    Dl_info di{};
+    if (!dladdr(local, &di) || !di.dli_fname) return 0;
+    std::string mod = baseName(di.dli_fname);
+    uintptr_t tBase = moduleBase(pid, mod);
+    if (!tBase) return 0;
+    uintptr_t addr = tBase + (reinterpret_cast<uintptr_t>(local) -
+                              reinterpret_cast<uintptr_t>(di.dli_fbase));
+    if (where) *where = di.dli_fname;
+    return addr;
 }
 
-// Continues the target until it stops, then reads x0 as the return value.
+// Continue until the target stops, then read x0. lr is set to 0 so the callee
+// faults on return; that fault is our completion signal. A fresh private stack
+// keeps the call from clobbering the target's own stack.
 bool remoteCall(pid_t pid, uintptr_t func, const uintptr_t* args, int nargs,
                 uintptr_t* ret) {
     user_pt_regs regs = g_saved;
     for (int i = 0; i < nargs; ++i) regs.regs[i] = args[i];
-    regs.regs[30] = 0;          // lr = 0 -> fault on return, we catch it
+    if (g_stackTop) regs.sp = g_stackTop;
+    regs.regs[29] = 0;
+    regs.regs[30] = 0;
     regs.pc = func;
 
-    if (ptraceSetRegs(pid, regs) != 0) return false;
+    if (setRegs(pid, regs) != 0) return false;
 
     int status = 0;
-    do {
+    for (int spins = 0; spins < 3; ++spins) {
         if (ptrace(PTRACE_CONT, pid, 0, 0) != 0) return false;
         if (waitpid(pid, &status, 0) < 0) return false;
-    } while (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+        if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSEGV) break;
+        if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP) break;
+        if (!WIFSTOPPED(status)) return false;
+    }
 
     user_pt_regs out{};
-    if (ptraceGetRegs(pid, out) != 0) return false;
+    if (getRegs(pid, out) != 0) return false;
     if (ret) *ret = out.regs[0];
     return true;
 }
@@ -94,39 +116,35 @@ bool writeRemote(pid_t pid, uintptr_t dst, const void* src, size_t len) {
     return true;
 }
 
-uintptr_t resolveRemote(pid_t pid, const char* module, const char* localModule,
-                        const char* sym) {
-    uintptr_t tBase = moduleBase(pid, module);
-    uintptr_t lBase = moduleBase(getpid(), localModule);
-    uintptr_t lAddr = localAddr(sym);
-    if (!tBase || !lBase || !lAddr) return 0;
-    return tBase + (lAddr - lBase);
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: %s <pid> <librobx.so path>\n", argv[0]);
-        return 2;
-    }
-    pid_t pid = static_cast<pid_t>(std::atoi(argv[1]));
-    const char* libPath = argv[2];
-    if (pid <= 0) {
-        std::fprintf(stderr, "bad pid\n");
-        return 2;
-    }
+    bool probe = false;
+    int argn = 1;
+    if (argc > 1 && std::strcmp(argv[1], "--probe") == 0) { probe = true; argn = 2; }
 
-    // Resolve remote addresses from our own libc/linker offsets (same build).
-    uintptr_t rMmap  = resolveRemote(pid, "libc.so", "libc.so", "mmap");
-    uintptr_t rDlopen = resolveRemote(pid, "linker64", "linker64", "dlopen");
-    uintptr_t rDlsym  = resolveRemote(pid, "linker64", "linker64", "dlsym");
+    if (argc != argn + 2) {
+        std::fprintf(stderr, "usage: %s [--probe] <pid> <librobx.so path>\n", argv[0]);
+        return 2;
+    }
+    pid_t pid = static_cast<pid_t>(std::atoi(argv[argn]));
+    const char* libPath = argv[argn + 1];
+    if (pid <= 0) { std::fprintf(stderr, "bad pid\n"); return 2; }
+
+    uintptr_t rMmap = resolveRemote(pid, "mmap");
+    uintptr_t rDlopen = resolveRemote(pid, "dlopen");
+    uintptr_t rDlsym = resolveRemote(pid, "dlsym");
+
+    std::fprintf(stderr, "resolve: mmap=%lx dlopen=%lx dlsym=%lx\n",
+                 (unsigned long)rMmap, (unsigned long)rDlopen,
+                 (unsigned long)rDlsym);
     if (!rMmap || !rDlopen || !rDlsym) {
-        std::fprintf(stderr,
-                     "symbol resolution failed (mmap=%lx dlopen=%lx dlsym=%lx)\n",
-                     (unsigned long)rMmap, (unsigned long)rDlopen,
-                     (unsigned long)rDlsym);
+        std::fprintf(stderr, "symbol resolution failed\n");
         return 3;
+    }
+    if (probe) {
+        std::fprintf(stderr, "probe ok\n");
+        return 0;
     }
 
     if (ptrace(PTRACE_ATTACH, pid, 0, 0) != 0) {
@@ -135,26 +153,28 @@ int main(int argc, char** argv) {
     }
     int status = 0;
     waitpid(pid, &status, 0);
-
-    if (ptraceGetRegs(pid, g_saved) != 0) {
+    if (getRegs(pid, g_saved) != 0) {
         std::perror("PTRACE_GETREGSET");
         ptrace(PTRACE_DETACH, pid, 0, 0);
         return 5;
     }
 
-    // Reserve one page in the target for strings + scratch.
-    uintptr_t mmapArgs[6] = {0, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
-                             MAP_PRIVATE | MAP_ANONYMOUS, (uintptr_t)-1, 0};
-    uintptr_t remoteMem = 0;
-    remoteCall(pid, rMmap, mmapArgs, 6, &remoteMem);
-    if (!remoteMem || remoteMem == (uintptr_t)-1) {
+    // RW scratch (strings) + a private stack. RW only: no W^X issues.
+    uintptr_t args0[6] = {0, 0x30000, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, (uintptr_t)-1, 0};
+    uintptr_t mem = 0;
+    remoteCall(pid, rMmap, args0, 6, &mem);
+    if (!mem || mem == (uintptr_t)-1) {
         std::fprintf(stderr, "remote mmap failed\n");
         ptrace(PTRACE_DETACH, pid, 0, 0);
         return 6;
     }
+    g_stackTop = (mem + 0x2f000) & ~(uintptr_t)0xf;
+    uintptr_t strSlot = mem;
+    uintptr_t symSlot = mem + 0x1000;
+    std::fprintf(stderr, "remote mem=%lx stack=%lx\n",
+                 (unsigned long)mem, (unsigned long)g_stackTop);
 
-    uintptr_t strSlot = remoteMem;
-    uintptr_t symSlot = remoteMem + 0x400;
     if (!writeRemote(pid, strSlot, libPath, std::strlen(libPath) + 1)) {
         std::fprintf(stderr, "write path failed\n");
         ptrace(PTRACE_DETACH, pid, 0, 0);
@@ -162,8 +182,9 @@ int main(int argc, char** argv) {
     }
 
     uintptr_t handle = 0;
-    uintptr_t dlArgs[2] = {strSlot, RTLD_NOW};
-    remoteCall(pid, rDlopen, dlArgs, 2, &handle);
+    uintptr_t a1[2] = {strSlot, RTLD_NOW};
+    remoteCall(pid, rDlopen, a1, 2, &handle);
+    std::fprintf(stderr, "dlopen handle=%lx\n", (unsigned long)handle);
     if (!handle) {
         std::fprintf(stderr, "remote dlopen failed\n");
         ptrace(PTRACE_DETACH, pid, 0, 0);
@@ -173,8 +194,9 @@ int main(int argc, char** argv) {
     const char* entry = "robx_init";
     writeRemote(pid, symSlot, entry, std::strlen(entry) + 1);
     uintptr_t initFn = 0;
-    uintptr_t dsArgs[2] = {handle, symSlot};
-    remoteCall(pid, rDlsym, dsArgs, 2, &initFn);
+    uintptr_t a2[2] = {handle, symSlot};
+    remoteCall(pid, rDlsym, a2, 2, &initFn);
+    std::fprintf(stderr, "dlsym robx_init=%lx\n", (unsigned long)initFn);
     if (!initFn) {
         std::fprintf(stderr, "remote dlsym(robx_init) failed\n");
         ptrace(PTRACE_DETACH, pid, 0, 0);
@@ -182,11 +204,10 @@ int main(int argc, char** argv) {
     }
 
     remoteCall(pid, initFn, nullptr, 0, nullptr);
+    std::fprintf(stderr, "robx_init returned\n");
 
-    // Restore the stopped thread exactly as we found it.
-    ptraceSetRegs(pid, g_saved);
+    setRegs(pid, g_saved);
     ptrace(PTRACE_DETACH, pid, 0, 0);
-
     std::printf("injected %s into pid %d\n", libPath, pid);
     return 0;
 }
