@@ -44,10 +44,17 @@ target_link_libraries(robx PRIVATE
 )
 
 # /W4-equivalent for clang.
-target_compile_options(robx PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+# BTI/PAC is mandatory: Android's own binaries are BTI-enabled, and an
+# indirectly-called function (our pc-based robx_init) faults unless the library
+# carries the BTI GNU property and landing pads.
+target_compile_options(robx PRIVATE
+    -Wall -Wextra -Wpedantic -Werror=return-type
+    -mbranch-protection=standard)
 
 # Export only the documented JNI entrypoint + init hooks.
-target_link_options(robx PRIVATE "-Wl,--version-script=${CMAKE_SOURCE_DIR}/src/exports.map")
+target_link_options(robx PRIVATE
+    "-Wl,--version-script=${CMAKE_SOURCE_DIR}/src/exports.map"
+    -Wl,-z,force-bti)
 
 # Root injector executable (module-free deployment path).
 add_subdirectory(injector)
