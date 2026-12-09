@@ -26,7 +26,9 @@ object Injector {
     private fun stageScript(ctx: Context): String {
         val dir = File(ctx.filesDir, "native").absolutePath
         return """
-            mkdir -p $STAGE
+            mkdir -p $STAGE $STAGE/queue $STAGE/done
+            chmod 777 $STAGE $STAGE/queue $STAGE/done
+            rm -f $STAGE/alive $STAGE/exec.log
             R=${'$'}(cat /proc/sys/kernel/random/uuid | tr -d '-')
             LIB="$STAGE/.l${'$'}R"
             INJ="$STAGE/.i${'$'}R"
@@ -104,10 +106,19 @@ object Injector {
         thread {
             try {
                 val name = "q-${System.currentTimeMillis()}.lua"
-                val cmd = "mkdir -p $STAGE/queue && cat > $STAGE/queue/$name"
+                val cmd = "mkdir -p $STAGE/queue && chmod 777 $STAGE/queue && cat > $STAGE/queue/$name"
                 val code = runSu(cmd, script)
-                if (code == 0) ExecutorBridge.log("queued $name")
-                else ExecutorBridge.log("queue failed with code $code", 2)
+                if (code != 0) {
+                    ExecutorBridge.log("queue failed with code $code", 2)
+                    return@thread
+                }
+                ExecutorBridge.log("queued $name · waiting for watcher")
+                Thread.sleep(1500)
+                runSu(
+                    "if [ -f $STAGE/exec.log ]; then tail -n 4 $STAGE/exec.log; " +
+                        "else echo 'NO_WATCHER: not injected — press START / Re-inject first'; fi",
+                    null
+                )
             } catch (t: Throwable) {
                 ExecutorBridge.log("queue error: ${t.message}", 2)
             }

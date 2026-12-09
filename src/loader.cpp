@@ -4,10 +4,12 @@
 #include <jni.h>
 
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -68,16 +70,36 @@ jobject currentActivity(JNIEnv* env) {
     return app;
 }
 
+void appendExecLog(const std::string& name, bool ok, const std::string& err) {
+    // World-readable result file so the companion app can show real outcomes.
+    FILE* fp = std::fopen("/data/local/tmp/robx/exec.log", "a");
+    if (!fp) return;
+    if (ok)
+        std::fprintf(fp, "OK %s\n", name.c_str());
+    else
+        std::fprintf(fp, "ERR %s: %s\n", name.c_str(), err.c_str());
+    std::fflush(fp);
+    fchmod(fileno(fp), 0666);
+    std::fclose(fp);
+}
+
 void runScriptFile(const std::string& path) {
     std::ifstream f(path);
-    if (!f) return;
+    if (!f) {
+        appendExecLog(path, false, "cannot open script");
+        return;
+    }
     std::stringstream ss;
     ss << f.rdbuf();
     std::string err;
-    if (!g_executor->run(ss.str(), err))
+    std::string name = std::filesystem::path(path).filename().string();
+    if (!g_executor->run(ss.str(), err)) {
         LOGE("script %s failed: %s", path.c_str(), err.c_str());
-    else
+        appendExecLog(name, false, err);
+    } else {
         LOGI("script %s ran clean", path.c_str());
+        appendExecLog(name, true, "");
+    }
 }
 } // namespace
 
@@ -278,12 +300,28 @@ extern "C" JNIEXPORT void robx_init() {
         for (const auto& s : scripts) runScriptFile(s);
 
         // Queue watcher: the companion app drops .lua files here (as root);
-        // we execute them in the live VM and archive to done/.
-        const std::string queue = "/data/local/tmp/robx/queue";
-        const std::string done = "/data/local/tmp/robx/done";
+        // we execute them in the live VM and archive to done/. The staging
+        // dir is pre-created 0777 by the root launcher so this process (the
+        // Roblox uid) can read/write across the uid boundary.
+        const std::string stage = "/data/local/tmp/robx";
+        const std::string queue = stage + "/queue";
+        const std::string done = stage + "/done";
         std::filesystem::create_directories(queue, ec);
         std::filesystem::create_directories(done, ec);
+        chmod(stage.c_str(), 0777);
+        chmod(queue.c_str(), 0777);
+        chmod(done.c_str(), 0777);
+        // Heartbeat: proves the watcher is alive to the companion app.
+        {
+            FILE* hb = std::fopen((stage + "/alive").c_str(), "w");
+            if (hb) { std::fputs("1", hb); std::fflush(hb); fchmod(fileno(hb), 0666); std::fclose(hb); }
+        }
+        int tick = 0;
         for (;;) {
+            if (++tick % 8 == 0) {
+                FILE* hb = std::fopen((stage + "/alive").c_str(), "w");
+                if (hb) { std::fputs("1", hb); std::fflush(hb); fchmod(fileno(hb), 0666); std::fclose(hb); }
+            }
             std::vector<std::string> pending;
             std::error_code e2;
             for (auto& e : std::filesystem::directory_iterator(queue, e2)) {

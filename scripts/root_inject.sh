@@ -17,7 +17,10 @@ BL_SRC="$HERE/blocklist.txt"
 [ -f "$LIB_SRC" ] || { echo "[!] librobx.so not found"; exit 1; }
 [ -f "$INJ_SRC" ] || { echo "[!] robx-inject not found"; exit 1; }
 
-mkdir -p "$STAGE"
+mkdir -p "$STAGE/queue" "$STAGE/done"
+chmod 777 "$STAGE" "$STAGE/queue" "$STAGE/done"
+rm -f "$STAGE/alive" "$STAGE/exec.log"
+
 R="$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-')"
 LIB="$STAGE/.l$R"
 INJ="$STAGE/.i$R"
