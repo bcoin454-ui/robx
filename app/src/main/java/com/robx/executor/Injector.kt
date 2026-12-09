@@ -134,10 +134,11 @@ object Injector {
                     return@thread
                 }
                 ExecutorBridge.log("queued $name · waiting for watcher")
-                Thread.sleep(1500)
+                Thread.sleep(2000)
                 runSu(
                     "if [ -f $STAGE/exec.log ]; then tail -n 4 $STAGE/exec.log; " +
-                        "else echo 'NO_WATCHER: not injected — press START / Re-inject first'; fi",
+                        "else echo 'NO_WATCHER: not injected — press START / Re-inject first'; " +
+                        "[ -f $STAGE/boot.log ] && { echo '--- boot ---'; tail -n 8 $STAGE/boot.log; }; fi",
                     null
                 )
             } catch (t: Throwable) {

@@ -3,11 +3,14 @@
 #include <android/log.h>
 #include <jni.h>
 
+#include <fcntl.h>
+#include <pthread.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -276,76 +279,99 @@ extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void*) {
 
 // Called by the patched library bootstrap after the process is up. Safe to
 // call once; later calls are ignored.
-extern "C" JNIEXPORT void robx_init() {
-    if (g_executor) return;
-
-    robx_install_shield();
-
-    g_executor = new robx::Executor();
-    if (!g_executor->initialize()) {
-        LOGE("executor init failed");
-        delete g_executor;
-        g_executor = nullptr;
-        return;
+static void bootmark(const char* msg) {
+    int fd = open("/data/local/tmp/robx/boot.log",
+                  O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) {
+        write(fd, msg, std::strlen(msg));
+        write(fd, "\n", 1);
+        fchmod(fd, 0666);
+        close(fd);
     }
-    LOGI("executor ready, workspace=%s", g_executor->workspace().c_str());
+}
 
-    std::thread([] {
-        // Footprint scrub: the mapping survives unlink, the on-disk artifact
-        // does not. Re-staging happens on every launch.
-        const std::string stage = ipcRoot();
-        unlink((stage + "/robx.so").c_str());
-        unlink("/data/local/tmp/robx/librobx.so");
-        unlink("/data/local/tmp/robx/robx-inject");
+// All heavy work runs on a real pthread with a normal stack. robx_init itself
+// only marks and spawns: it is called through ptrace with a borrowed stack, so
+// keeping it tiny avoids crashes inside VM/thread setup.
+static void* heavyInit(void*) {
+    bootmark("thread-entry");
+    robx_install_shield();
+    bootmark("shield-ok");
 
-        const std::string ws = g_executor->workspace();
-        runScriptFile(ws + "/init.lua");
+    robx::Executor* ex = new robx::Executor();
+    if (!ex->initialize()) {
+        bootmark("exec-fail");
+        delete ex;
+        return nullptr;
+    }
+    g_executor = ex;
+    bootmark("exec-ok");
 
-        const std::string dir = ws + "/autoexec";
-        std::error_code ec;
-        std::vector<std::string> scripts;
-        for (auto& e : std::filesystem::directory_iterator(dir, ec)) {
-            if (e.is_regular_file() && e.path().extension() == ".lua")
-                scripts.push_back(e.path().string());
-        }
-        std::sort(scripts.begin(), scripts.end());
-        for (const auto& s : scripts) runScriptFile(s);
+    const std::string stage = ipcRoot();
+    unlink((stage + "/robx.so").c_str());
+    unlink("/data/local/tmp/robx/librobx.so");
+    unlink("/data/local/tmp/robx/robx-inject");
 
-        // Queue watcher: the companion app drops .lua files here (as root);
-        // we execute them in the live VM and archive to done/. Everything is
-        // inside our own data dir, so no shell_data_file cross-domain access.
-        const std::string queue = stage + "/queue";
-        const std::string done = stage + "/done";
-        std::filesystem::create_directories(queue, ec);
-        std::filesystem::create_directories(done, ec);
-        chmod(stage.c_str(), 0777);
-        chmod(queue.c_str(), 0777);
-        chmod(done.c_str(), 0777);
-        // Heartbeat: proves the watcher is alive to the companion app.
-        {
+    const std::string ws = g_executor->workspace();
+    runScriptFile(ws + "/init.lua");
+
+    const std::string dir = ws + "/autoexec";
+    std::error_code ec;
+    std::vector<std::string> scripts;
+    for (auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (e.is_regular_file() && e.path().extension() == ".lua")
+            scripts.push_back(e.path().string());
+    }
+    std::sort(scripts.begin(), scripts.end());
+    for (const auto& s : scripts) runScriptFile(s);
+
+    const std::string queue = stage + "/queue";
+    const std::string done = stage + "/done";
+    std::filesystem::create_directories(queue, ec);
+    std::filesystem::create_directories(done, ec);
+    chmod(stage.c_str(), 0777);
+    chmod(queue.c_str(), 0777);
+    chmod(done.c_str(), 0777);
+    bootmark("watcher-start");
+    {
+        FILE* hb = std::fopen((stage + "/alive").c_str(), "w");
+        if (hb) { std::fputs("1", hb); std::fflush(hb); fchmod(fileno(hb), 0666); std::fclose(hb); }
+    }
+    int tick = 0;
+    for (;;) {
+        if (++tick % 8 == 0) {
             FILE* hb = std::fopen((stage + "/alive").c_str(), "w");
             if (hb) { std::fputs("1", hb); std::fflush(hb); fchmod(fileno(hb), 0666); std::fclose(hb); }
         }
-        int tick = 0;
-        for (;;) {
-            if (++tick % 8 == 0) {
-                FILE* hb = std::fopen((stage + "/alive").c_str(), "w");
-                if (hb) { std::fputs("1", hb); std::fflush(hb); fchmod(fileno(hb), 0666); std::fclose(hb); }
-            }
-            std::vector<std::string> pending;
-            std::error_code e2;
-            for (auto& e : std::filesystem::directory_iterator(queue, e2)) {
-                if (e.is_regular_file() && e.path().extension() == ".lua")
-                    pending.push_back(e.path().string());
-            }
-            std::sort(pending.begin(), pending.end());
-            for (const auto& p : pending) {
-                runScriptFile(p);
-                std::error_code e3;
-                std::filesystem::rename(p, done + "/" + std::filesystem::path(p).filename().string(), e3);
-                if (e3) std::filesystem::remove(p, e3);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::vector<std::string> pending;
+        std::error_code e2;
+        for (auto& e : std::filesystem::directory_iterator(queue, e2)) {
+            if (e.is_regular_file() && e.path().extension() == ".lua")
+                pending.push_back(e.path().string());
         }
-    }).detach();
+        std::sort(pending.begin(), pending.end());
+        for (const auto& p : pending) {
+            runScriptFile(p);
+            std::error_code e3;
+            std::filesystem::rename(p, done + "/" + std::filesystem::path(p).filename().string(), e3);
+            if (e3) std::filesystem::remove(p, e3);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    return nullptr;
+}
+
+static std::atomic<bool> g_started{false};
+
+extern "C" JNIEXPORT void robx_init() {
+    bootmark("enter");
+    if (g_started.exchange(true)) return;
+    pthread_t t;
+    int rc = pthread_create(&t, nullptr, heavyInit, nullptr);
+    if (rc == 0) {
+        pthread_detach(t);
+        bootmark("spawned");
+    } else {
+        bootmark("pthread-fail");
+    }
 }
