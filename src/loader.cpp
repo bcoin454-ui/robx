@@ -73,13 +73,35 @@ jobject currentActivity(JNIEnv* env) {
 // IPC root lives inside the Roblox package data dir so the injected process
 // (Roblox uid, own SELinux label) can read/write it without crossing into
 // shell_data_file. Derived from our own cmdline.
+// The app data dir is not always /data/user/0 (work profiles, cloned apps,
+// secondary users). Find the dir for our package that is owned by our uid.
+std::string findDataDir(const std::string& pkg) {
+    uid_t uid = getuid();
+    std::error_code ec;
+    std::vector<std::string> cands;
+    cands.push_back("/data/data/" + pkg);
+    for (auto& e : std::filesystem::directory_iterator("/data/user", ec)) {
+        if (!e.is_directory()) continue;
+        cands.push_back(e.path().string() + "/" + pkg);
+    }
+    std::string firstExisting;
+    for (const auto& c : cands) {
+        struct stat st{};
+        if (stat(c.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (firstExisting.empty()) firstExisting = c;
+        if (st.st_uid == uid) return c;
+    }
+    return firstExisting;
+}
+
 std::string ipcRoot() {
     std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
     std::string pkg;
     if (cmdline && std::getline(cmdline, pkg, '\0') && !pkg.empty()) {
         auto colon = pkg.find(':');
         if (colon != std::string::npos) pkg = pkg.substr(0, colon);
-        return "/data/data/" + pkg + "/robx";
+        std::string dir = findDataDir(pkg);
+        if (!dir.empty()) return dir + "/robx";
     }
     return "/data/local/tmp/robx";
 }

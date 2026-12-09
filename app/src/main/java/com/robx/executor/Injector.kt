@@ -28,13 +28,22 @@ object Injector {
         PM=${'$'}(command -v pm 2>/dev/null || echo /system/bin/pm)
         PIDOF=${'$'}(command -v pidof 2>/dev/null || echo /system/bin/pidof)
         MONKEY=${'$'}(command -v monkey 2>/dev/null || echo /system/bin/monkey)
+        DUMPSYS=${'$'}(command -v dumpsys 2>/dev/null || echo /system/bin/dumpsys)
         PKG=${'$'}("${'$'}PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | grep -i client | head -1)
         [ -n "${'$'}PKG" ] || PKG=${'$'}("${'$'}PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox | head -1)
         [ -n "${'$'}PKG" ] || PKG=$DEFAULT_PKG
-        APP=/data/user/0/${'$'}PKG
-        [ -d "${'$'}APP" ] || APP=/data/data/${'$'}PKG
-        if [ ! -d "${'$'}APP" ]; then
+        DATA=${'$'}("${'$'}DUMPSYS" package "${'$'}PKG" 2>/dev/null | sed -n 's/.*dataDir=\([^ ]*\).*/\1/p' | head -1)
+        if [ -z "${'$'}DATA" ] || [ ! -d "${'$'}DATA" ]; then
+            DATA=""
+            for d in /data/user/*/"${'$'}PKG" /data/data/"${'$'}PKG"; do
+                [ -d "${'$'}d" ] && DATA="${'$'}d" && break
+            done
+        fi
+        APP="${'$'}DATA"
+        if [ -z "${'$'}APP" ] || [ ! -d "${'$'}APP" ]; then
             echo "roblox data dir not found for '${'$'}PKG'"
+            echo "probing:"
+            ls -d /data/user/*/"${'$'}PKG" /data/data/"${'$'}PKG" 2>/dev/null
             "${'$'}PM" list packages 2>/dev/null | sed 's/^package://' | grep -i roblox
             exit 4
         fi

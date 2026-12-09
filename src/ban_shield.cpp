@@ -24,6 +24,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <random>
@@ -75,13 +77,33 @@ std::string randHex(size_t bytes) {
     return s;
 }
 
+std::string findDataDir(const std::string& pkg) {
+    uid_t uid = getuid();
+    std::error_code ec;
+    std::vector<std::string> cands;
+    cands.push_back("/data/data/" + pkg);
+    for (auto& e : std::filesystem::directory_iterator("/data/user", ec)) {
+        if (!e.is_directory()) continue;
+        cands.push_back(e.path().string() + "/" + pkg);
+    }
+    std::string first;
+    for (const auto& c : cands) {
+        struct stat st{};
+        if (stat(c.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (first.empty()) first = c;
+        if (st.st_uid == uid) return c;
+    }
+    return first;
+}
+
 std::string appIpcRoot() {
     std::ifstream c("/proc/self/cmdline", std::ios::binary);
     std::string pkg;
     if (c && std::getline(c, pkg, '\0') && !pkg.empty()) {
         auto colon = pkg.find(':');
         if (colon != std::string::npos) pkg = pkg.substr(0, colon);
-        return "/data/data/" + pkg + "/robx";
+        std::string dir = findDataDir(pkg);
+        if (!dir.empty()) return dir + "/robx";
     }
     return "/data/local/tmp/robx";
 }
